@@ -29,6 +29,34 @@ export interface ApiRequestOptions {
   signal?: AbortSignal;
 }
 
+export function resolveApiBaseUrl(rawBase?: string): string {
+  const trimmed = rawBase?.trim() ?? '';
+  if (!trimmed) {
+    return '/api/v1';
+  }
+
+  if (trimmed.startsWith('/')) {
+    return trimmed.replace(/\/+$/, '') || '/api/v1';
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '/api/v1';
+    }
+    const clean = parsed.toString().replace(/\/+$/, '');
+    return clean.endsWith('/api/v1') ? clean : `${clean}/api/v1`;
+  } catch {
+    return '/api/v1';
+  }
+}
+
+export function buildApiUrl(path: string, rawBase = import.meta.env.VITE_API_BASE_URL): string {
+  const base = resolveApiBaseUrl(rawBase);
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${base}${normalizedPath}`;
+}
+
 export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (options.body !== undefined) {
@@ -38,7 +66,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
     headers['Authorization'] = `Bearer ${options.token}`;
   }
 
-  const response = await fetch(`/api/v1${path}`, {
+  const response = await fetch(buildApiUrl(path), {
     method: options.method ?? 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,

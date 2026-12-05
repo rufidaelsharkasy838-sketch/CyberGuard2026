@@ -1,102 +1,16 @@
-import cors from 'cors';
 import express from 'express';
 import fs from 'fs';
 import helmet from 'helmet';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { env } from './server/config/env.ts';
-import { apiNotFoundHandler, AppError, errorHandler } from './server/middleware/errorHandler.ts';
-import { apiRateLimiter } from './server/middleware/rateLimit.ts';
-import { analyticsRouter } from './server/routes/analytics.routes.ts';
-import { auditLogsRouter } from './server/routes/auditLogs.routes.ts';
-import { authRouter } from './server/routes/auth.routes.ts';
-import { healthRouter } from './server/routes/health.routes.ts';
-import { incidentsRouter } from './server/routes/incidents.routes.ts';
-import { notificationsRouter } from './server/routes/notifications.routes.ts';
-import { usersRouter } from './server/routes/users.routes.ts';
-import { vulnerabilitiesRouter } from './server/routes/vulnerabilities.routes.ts';
-import './server/types/auth.ts';
+import { createApiApp } from './server/app.ts';
+import { env, resolvedAppUrl } from './server/config/env.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export async function createServer() {
-  const app = express();
-  app.set('trust proxy', 1);
-
-  // Build strict CORS origin allowlist (never wildcard on authenticated APIs)
-  const allowedOrigins = new Set<string>([
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-  ]);
-  if (env.APP_URL) {
-    allowedOrigins.add(env.APP_URL.replace(/\/$/, ''));
-  }
-
-  function isSameOriginRequest(origin: string, req: express.Request): boolean {
-    try {
-      const originUrl = new URL(origin);
-      const forwardedHost = req.headers['x-forwarded-host'];
-      const rawHost =
-        typeof forwardedHost === 'string' && forwardedHost.trim()
-          ? forwardedHost.split(',')[0].trim()
-          : req.headers.host;
-      if (!rawHost) return false;
-      return originUrl.host.toLowerCase() === rawHost.toLowerCase();
-    } catch {
-      return false;
-    }
-  }
-
-  // Apply strict Helmet headers + CORS + rate limiting to /api/v1 routes
-  app.use(
-    '/api/v1',
-    helmet(),
-    cors((req, callback) => {
-      const origin = req.headers.origin;
-      if (!origin) {
-        callback(null, { origin: true, credentials: true });
-        return;
-      }
-      const normalized = origin.replace(/\/$/, '');
-      if (allowedOrigins.has(normalized) || isSameOriginRequest(origin, req)) {
-        callback(null, {
-          origin: true,
-          credentials: true,
-          methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-          allowedHeaders: ['Content-Type', 'Authorization'],
-        });
-        return;
-      }
-      callback(new AppError('Origin not allowed by CORS policy', 403, 'CORS_FORBIDDEN'));
-    }),
-    apiRateLimiter,
-    express.json({ limit: '100kb' }),
-  );
-
-  // API v1 Routes
-  app.use('/api/v1', healthRouter);
-  app.use('/api/v1/auth', authRouter);
-  app.use('/api/v1/users', usersRouter);
-  app.use('/api/v1/incidents', incidentsRouter);
-  app.use('/api/v1/vulnerabilities', vulnerabilitiesRouter);
-  app.use('/api/v1/notifications', notificationsRouter);
-  app.use('/api/v1/analytics', analyticsRouter);
-  app.use('/api/v1/audit-logs', auditLogsRouter);
-
-  // Serve CyberGuard SVG favicon cleanly so direct /favicon.ico requests never 404
-  app.get('/favicon.ico', (_req, res) => {
-    res
-      .status(200)
-      .set('Content-Type', 'image/svg+xml')
-      .send(
-        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="6" fill="#050A15"/><path d="M12 3.5L5.5 6.4V11.6C5.5 15.8 8.3 19.7 12 20.8C15.7 19.7 18.5 15.8 18.5 11.6V6.4L12 3.5Z" stroke="#22D3EE" stroke-width="1.75" stroke-linejoin="round"/><path d="M9.2 12.2L11.1 14.1L15 10" stroke="#34D399" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-      );
-  });
-
-  // Unmatched API routes and centralized API error handler
-  app.use('/api', apiNotFoundHandler);
-  app.use('/api', errorHandler);
+  const app = createApiApp();
 
   if (env.NODE_ENV === 'test' || Boolean(process.env.VITEST)) {
     return app;
@@ -115,10 +29,11 @@ export async function createServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const appOrigin = resolvedAppUrl ?? env.APP_URL;
     const isProxiedRemote =
-      Boolean(env.APP_URL) &&
-      !env.APP_URL!.includes('localhost') &&
-      !env.APP_URL!.includes('127.0.0.1');
+      Boolean(appOrigin) &&
+      !appOrigin!.includes('localhost') &&
+      !appOrigin!.includes('127.0.0.1');
     const disableHmr = process.env.DISABLE_HMR === 'true' || isProxiedRemote;
 
     const { createServer: createViteServer } = await import('vite');

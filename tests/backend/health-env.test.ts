@@ -1,15 +1,33 @@
 import express from 'express';
 import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { validateDatabaseUrl } from '../../server/config/env.ts';
+import { validateDatabaseUrl, validateHttpUrl } from '../../server/config/env.ts';
 import { sanitizeErrorCode } from '../../server/config/supabase.ts';
 
 describe('Backend DATABASE_URL Validation & Independent Health Checks', () => {
   afterEach(() => {
     vi.doUnmock('../../server/config/supabase.ts');
     vi.doUnmock('../../server/config/env.ts');
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     vi.resetModules();
+  });
+
+  it('validates HTTP/HTTPS URLs for Vercel, APP_URL, and SUPABASE_URL normalization', () => {
+    expect(validateHttpUrl(undefined)).toEqual({ valid: false, reason: 'UNCONFIGURED' });
+    expect(validateHttpUrl('')).toEqual({ valid: false, reason: 'UNCONFIGURED' });
+    expect(validateHttpUrl('ftp://example.supabase.co')).toEqual({
+      valid: false,
+      reason: 'INVALID_URL_SCHEME',
+    });
+    expect(validateHttpUrl('not-a-valid-url')).toEqual({
+      valid: false,
+      reason: 'INVALID_URL_FORMAT',
+    });
+    expect(validateHttpUrl('https://cyber-guard2026.vercel.app/')).toEqual({
+      valid: true,
+      normalized: 'https://cyber-guard2026.vercel.app',
+    });
   });
 
   it('validates PostgreSQL DATABASE_URL format and rejects invalid schemes or placeholders', () => {
@@ -133,6 +151,46 @@ describe('Backend DATABASE_URL Validation & Independent Health Checks', () => {
     expect(untrustedRes.body.error.code).toBe('CORS_FORBIDDEN');
   });
 
+  it('resolves VERCEL_URL, VERCEL_PROJECT_PRODUCTION_URL, and ALLOWED_ORIGINS into CORS allowlist', async () => {
+    vi.stubEnv('VERCEL', '1');
+    vi.stubEnv('VERCEL_URL', 'cyber-guard2026-git-main.vercel.app');
+    vi.stubEnv('VERCEL_PROJECT_PRODUCTION_URL', 'cyber-guard2026.vercel.app');
+    vi.stubEnv('ALLOWED_ORIGINS', 'https://custom.cyberguard.example/, javascript:alert(1)');
+
+    const { resolveAllowedOrigins } = await import('../../server/app.ts');
+    const origins = resolveAllowedOrigins();
+
+    expect(origins.has('https://cyber-guard2026-git-main.vercel.app')).toBe(true);
+    expect(origins.has('https://cyber-guard2026.vercel.app')).toBe(true);
+    expect(origins.has('https://custom.cyberguard.example')).toBe(true);
+    expect(origins.has('javascript:alert(1)')).toBe(false);
+  });
+
+  it('handles /api/v1/health, /favicon.ico, and unknown /api routes through api/index.ts serverless entrypoint', async () => {
+    vi.doMock('../../server/config/supabase.ts', () => ({
+      supabaseAdmin: null,
+      createSupabaseAnonClient: () => null,
+      pgPool: null,
+      checkDatabaseHealth: async () => ({ status: 'connected' }),
+      checkSupabaseAuthHealth: async () => ({ status: 'connected' }),
+      isSupabaseNetworkError: () => false,
+    }));
+
+    const { default: handler } = await import('../../api/index.ts');
+
+    const healthRes = await request(handler).get('/api/v1/health');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body.status).toBe('ok');
+
+    const favRes = await request(handler).get('/favicon.ico');
+    expect(favRes.status).toBe(200);
+    expect(favRes.headers['content-type']).toContain('image/svg+xml');
+
+    const notFoundRes = await request(handler).get('/api/v1/does-not-exist');
+    expect(notFoundRes.status).toBe(404);
+    expect(notFoundRes.body.error.code).toBe('NOT_FOUND');
+  });
+
   it('flags URL-shaped SUPABASE_SERVICE_ROLE_KEY as INVALID_SERVICE_ROLE_KEY in checkSupabaseAuthHealth', async () => {
     vi.doUnmock('../../server/config/supabase.ts');
     vi.doMock('../../server/config/env.ts', () => ({
@@ -143,6 +201,8 @@ describe('Backend DATABASE_URL Validation & Independent Health Checks', () => {
         SUPABASE_ANON_KEY: 'sb_publishable_test',
         SUPABASE_SERVICE_ROLE_KEY: 'https://example.supabase.co',
       },
+      isVercelRuntime: false,
+      supabaseUrlValidation: { valid: true, normalized: 'https://example.supabase.co' },
       isSupabaseConfigured: true,
       isDatabaseConfigured: false,
       databaseUrlValidation: { valid: false, reason: 'UNCONFIGURED' },

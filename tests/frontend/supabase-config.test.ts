@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildApiUrl, resolveApiBaseUrl } from '../../src/lib/api';
 
 describe('Frontend Supabase Environment Validation', () => {
   afterEach(() => {
@@ -31,6 +32,17 @@ describe('Frontend Supabase Environment Validation', () => {
     expect(mod.supabaseConfigError).toBeTruthy();
   });
 
+  it('does not initialize browser client when VITE_SUPABASE_ANON_KEY is missing', async () => {
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://example-project.supabase.co');
+    vi.stubEnv('VITE_SUPABASE_ANON_KEY', '');
+
+    const mod = await import('../../src/lib/supabase');
+
+    expect(mod.supabase).toBeNull();
+    expect(mod.isSupabaseFrontendConfigured).toBe(false);
+    expect(mod.supabaseConfigError).toBeNull();
+  });
+
   it('initializes Supabase browser client cleanly when VITE_SUPABASE_URL is a valid HTTPS URL', async () => {
     vi.stubEnv('VITE_SUPABASE_URL', 'https://example-project.supabase.co');
     vi.stubEnv('VITE_SUPABASE_ANON_KEY', 'public-anon-key-example');
@@ -40,5 +52,28 @@ describe('Frontend Supabase Environment Validation', () => {
     expect(mod.supabase).not.toBeNull();
     expect(mod.isSupabaseFrontendConfigured).toBe(true);
     expect(mod.supabaseConfigError).toBeNull();
+  });
+});
+
+describe('Frontend API Base URL Resolution', () => {
+  it('defaults to relative /api/v1 and supports custom HTTPS origins or relative paths safely', () => {
+    expect(resolveApiBaseUrl(undefined)).toBe('/api/v1');
+    expect(resolveApiBaseUrl('')).toBe('/api/v1');
+    expect(resolveApiBaseUrl('/custom-api/v1/')).toBe('/custom-api/v1');
+    expect(resolveApiBaseUrl('https://cyber-guard2026.vercel.app/')).toBe(
+      'https://cyber-guard2026.vercel.app/api/v1',
+    );
+    expect(resolveApiBaseUrl('https://cyber-guard2026.vercel.app/api/v1/')).toBe(
+      'https://cyber-guard2026.vercel.app/api/v1',
+    );
+    expect(resolveApiBaseUrl('javascript:alert(1)')).toBe('/api/v1');
+    expect(resolveApiBaseUrl('ftp://invalid.example')).toBe('/api/v1');
+  });
+
+  it('builds full API endpoint paths cleanly with or without leading slashes', () => {
+    expect(buildApiUrl('health', undefined)).toBe('/api/v1/health');
+    expect(buildApiUrl('/incidents', 'https://cyber-guard2026.vercel.app')).toBe(
+      'https://cyber-guard2026.vercel.app/api/v1/incidents',
+    );
   });
 });

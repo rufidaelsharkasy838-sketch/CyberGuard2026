@@ -1,11 +1,35 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Pool } from 'pg';
 import {
+  createMockSupabaseAnonClient,
+  createMockSupabaseUserClient,
+  mockSupabaseAdmin,
+} from './mockSupabase.ts';
+import {
   databaseUrlValidation,
   env,
   isDatabaseConfigured,
   isSupabaseConfigured,
+  isVercelRuntime,
+  supabaseUrlValidation,
 } from './env.ts';
+
+const vercelRuntime = Boolean(isVercelRuntime);
+const resolvedSupabaseUrlValidation =
+  supabaseUrlValidation ??
+  (env.SUPABASE_URL
+    ? {
+        valid: /^https?:\/\//i.test(env.SUPABASE_URL.trim()),
+        normalized: env.SUPABASE_URL.trim().replace(/\/$/, ''),
+      }
+    : { valid: false, reason: 'UNCONFIGURED' as const });
+
+const useInMemoryFallback =
+  !isSupabaseConfigured && !vercelRuntime && env.NODE_ENV !== 'test' && !process.env.VITEST;
+
+if (useInMemoryFallback) {
+  console.warn('[AI Studio] Supabase not configured — in-memory mock active');
+}
 
 export type DependencyStatus = 'connected' | 'unconfigured' | 'error';
 
@@ -39,59 +63,86 @@ export function isSupabaseNetworkError(err: unknown): boolean {
   );
 }
 
-export const supabaseAdmin: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(env.SUPABASE_URL!, env.SUPABASE_SERVICE_ROLE_KEY!, {
+function safeCreateSupabaseAdmin(): SupabaseClient | null {
+  if (!isSupabaseConfigured || !resolvedSupabaseUrlValidation.normalized || !env.SUPABASE_SERVICE_ROLE_KEY) {
+    return useInMemoryFallback ? mockSupabaseAdmin : null;
+  }
+  try {
+    return createClient(resolvedSupabaseUrlValidation.normalized, env.SUPABASE_SERVICE_ROLE_KEY, {
       auth: {
         autoRefreshToken: false,
         persistSession: false,
       },
-    })
-  : null;
-
-export function createSupabaseAnonClient(): SupabaseClient | null {
-  if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) {
+    });
+  } catch {
     return null;
   }
-  return createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false,
-      detectSessionInUrl: false,
-    },
-  });
+}
+
+export const supabaseAdmin: SupabaseClient | null = safeCreateSupabaseAdmin();
+
+export function createSupabaseAnonClient(): SupabaseClient | null {
+  if (!resolvedSupabaseUrlValidation.valid || !resolvedSupabaseUrlValidation.normalized || !env.SUPABASE_ANON_KEY) {
+    return useInMemoryFallback ? createMockSupabaseAnonClient() : null;
+  }
+  try {
+    return createClient(resolvedSupabaseUrlValidation.normalized, env.SUPABASE_ANON_KEY, {
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false,
+        detectSessionInUrl: false,
+      },
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function createSupabaseUserClient(accessToken: string): SupabaseClient | null {
-  if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY || !accessToken) {
+  if (!accessToken) {
     return null;
   }
-  return createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
-    global: {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
+  if (!resolvedSupabaseUrlValidation.valid || !resolvedSupabaseUrlValidation.normalized || !env.SUPABASE_ANON_KEY) {
+    return useInMemoryFallback ? createMockSupabaseUserClient(accessToken) : null;
+  }
+  try {
+    return createClient(resolvedSupabaseUrlValidation.normalized, env.SUPABASE_ANON_KEY, {
+      global: {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
       },
-    },
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false,
-      detectSessionInUrl: false,
-    },
-  });
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false,
+        detectSessionInUrl: false,
+      },
+    });
+  } catch {
+    return null;
+  }
 }
 
-export const pgPool: Pool | null =
-  isDatabaseConfigured && databaseUrlValidation.valid
-    ? new Pool({
-        connectionString: env.DATABASE_URL,
-        ssl:
-          env.NODE_ENV === 'production' || env.DATABASE_URL?.includes('supabase')
-            ? { rejectUnauthorized: false }
-            : undefined,
-        max: 10,
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 5000,
-      })
-    : null;
+let resolvedPgPool: Pool | null = null;
+if (isDatabaseConfigured && databaseUrlValidation.valid) {
+  try {
+    resolvedPgPool = new Pool({
+      connectionString: env.DATABASE_URL,
+      ssl:
+        env.NODE_ENV === 'production' || vercelRuntime || env.DATABASE_URL?.includes('supabase')
+          ? { rejectUnauthorized: false }
+          : undefined,
+      max: vercelRuntime ? 3 : 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 5000,
+    });
+  } catch {
+    console.warn('[AI Studio] DB not connected — mock active');
+    resolvedPgPool = null;
+  }
+}
+
+export const pgPool: Pool | null = resolvedPgPool;
 
 if (pgPool) {
   pgPool.on('error', (err) => {
@@ -125,9 +176,20 @@ export async function checkDatabaseHealth(): Promise<DependencyHealth> {
 }
 
 export async function checkSupabaseAuthHealth(): Promise<DependencyHealth> {
+  if (env.SUPABASE_URL && !resolvedSupabaseUrlValidation.valid) {
+    const code =
+      resolvedSupabaseUrlValidation.reason === 'INVALID_URL_SCHEME'
+        ? 'INVALID_SUPABASE_URL_SCHEME'
+        : 'INVALID_SUPABASE_URL_FORMAT';
+    if (env.NODE_ENV !== 'test') {
+      console.warn(`[CyberGuard Auth Health] Invalid SUPABASE_URL configuration (code: ${code})`);
+    }
+    return { status: 'error', code };
+  }
+
   if (
     !isSupabaseConfigured ||
-    !env.SUPABASE_URL ||
+    !resolvedSupabaseUrlValidation.normalized ||
     !env.SUPABASE_ANON_KEY ||
     !env.SUPABASE_SERVICE_ROLE_KEY
   ) {
@@ -144,7 +206,7 @@ export async function checkSupabaseAuthHealth(): Promise<DependencyHealth> {
   }
 
   try {
-    const baseUrl = env.SUPABASE_URL.replace(/\/$/, '');
+    const baseUrl = resolvedSupabaseUrlValidation.normalized;
     const authSettingsUrl = `${baseUrl}/auth/v1/settings`;
     const response = await fetch(authSettingsUrl, {
       method: 'GET',
